@@ -10,9 +10,14 @@ from rq import Queue
 from app.accounts import connect
 from app.comparison import compare_documents
 from app.config import Settings
-from app.field_extraction import LABELS, suggest_fields
-from app.gemini_reader import ReaderError, configured
+from app.documents import DocumentType
+from app.extraction_adapter import comparison_input, extract_saved
+from app.field_extraction import LABELS
+from app.land_parser import FIELDS
 from app.ocr_engine import extract
+from app.ocr_queue_status import queue_status
+from app.ocr_readiness import available, engine_status
+from app.ocr_types import OCRError
 from app.storage import DocumentStorage, decrypt, encrypt
 from app.uploads import owned_case, summary
 
@@ -23,20 +28,24 @@ router = APIRouter(prefix="/api/v1/cases", tags=["OCR"])
 def start(case_id: UUID, request: Request):
     with connect(request) as connection:
         case, user = owned_case(request, connection, case_id, lock=True)
-        current = connection.execute(
-            "SELECT ocr_started_at FROM cases WHERE id=%s", (case_id,)
-        ).fetchone()["ocr_started_at"]
+        run = connection.execute(
+            "SELECT ocr_started_at,ocr_run_id FROM cases WHERE id=%s", (case_id,)
+        ).fetchone()
+        current = run["ocr_started_at"]
         if case["status"] in ("queued", "processing"):
-            if current and current > datetime.now(UTC) - timedelta(hours=4):
+            state = queue_status(request.app.state.settings, case_id, run["ocr_run_id"], current)
+            if (
+                state["state"] != "interrupted"
+                and current
+                and current > datetime.now(UTC) - timedelta(hours=4)
+            ):
                 return {"status": case["status"]}
         elif case["status"] not in ("documents_ready", "failed", "needs_verification"):
             raise HTTPException(409, "Confirm documents before OCR")
         if not summary(connection, case_id)["ready"]:
             raise HTTPException(409, "Three documents required")
-        if request.app.state.settings.ocr_engine == "gemini" and not configured(
-            request.app.state.settings
-        ):
-            raise HTTPException(503, "gemini_not_configured")
+        if not available(engine_status(request.app.state.settings)):
+            raise HTTPException(503, "ocr_not_configured")
         run_id = uuid4()
         connection.execute(
             "UPDATE cases SET status='queued',ocr_run_id=%s,ocr_started_at=now(),"
@@ -146,6 +155,12 @@ def process_case(case_id: str, run_id: str):
                     "reviewed_text=NULL,reviewed_at=NULL,field_review=NULL,field_reviewed_at=NULL",
                     (document["id"], encrypted),
                 )
+                for engine in {a["engine"] for p in result["pages"] for a in p.get("attempts", [])}:
+                    if engine in {"gcv", "gemini", "tesseract"}:
+                        connection.execute(
+                            "INSERT INTO audit_logs(action,target_id) VALUES (%s,%s)",
+                            ("ocr_engine_" + engine, document["id"]),
+                        )
             completed += document["page_count"]
         with db() as connection:
             case = connection.execute(
@@ -172,7 +187,7 @@ def process_case(case_id: str, run_id: str):
                 "AND deleted_at IS NULL",
                 (
                     json.dumps(
-                        {"error": error.code if isinstance(error, ReaderError) else "ocr_failed"}
+                        {"error": error.code if isinstance(error, OCRError) else "ocr_failed"}
                     ),
                     case_id,
                     run_id,
@@ -187,11 +202,20 @@ def process_case(case_id: str, run_id: str):
 def results(case_id: UUID, request: Request):
     with connect(request) as connection:
         case, _ = owned_case(request, connection, case_id)
-        progress = connection.execute(
-            "SELECT ocr_progress FROM cases WHERE id=%s", (case_id,)
-        ).fetchone()["ocr_progress"]
+        run = connection.execute(
+            "SELECT ocr_progress,ocr_started_at,ocr_run_id FROM cases WHERE id=%s", (case_id,)
+        ).fetchone()
+        progress = run["ocr_progress"]
+        queue = (
+            queue_status(
+                request.app.state.settings, case_id, run["ocr_run_id"], run["ocr_started_at"]
+            )
+            if case["status"] in {"queued", "processing"}
+            else None
+        )
+        interrupted = queue and queue["state"] == "interrupted"
         rows = connection.execute(
-            "SELECT d.id,d.document_type,o.result,o.reviewed_text,"
+            "SELECT d.id,d.document_type,d.type_confirmed,o.result,o.reviewed_text,"
             "o.reviewed_at,o.field_review,o.field_reviewed_at FROM documents d JOIN document_ocr o "
             "ON o.document_id=d.id WHERE d.case_id=%s "
             "AND d.superseded_at IS NULL ORDER BY d.document_type",
@@ -203,6 +227,9 @@ def results(case_id: UUID, request: Request):
             for row in rows:
                 aad = "ocr/" + str(row["id"])
                 original = json.loads(decrypt(bytes(row["result"]), storage.key, aad))
+                if row["type_confirmed"] and "classification" in original:
+                    original["classification"]["needs_review"] = False
+                    original["classification"]["confirmed_type"] = row["document_type"]
                 transcription = (
                     decrypt(bytes(row["reviewed_text"]), storage.key, aad + "/review").decode()
                     if row["reviewed_text"]
@@ -218,7 +245,12 @@ def results(case_id: UUID, request: Request):
                         id=row["id"],
                         document_type=row["document_type"],
                         **original,
-                        extraction=suggest_fields(original["pages"], transcription),
+                        extraction=extract_saved(
+                            original,
+                            row["document_type"],
+                            transcription,
+                            request.app.state.settings.ocr_confidence_threshold,
+                        ),
                         field_review=field_review,
                         field_reviewed_at=row["field_reviewed_at"],
                         reviewed_text=decrypt(
@@ -231,22 +263,59 @@ def results(case_id: UUID, request: Request):
                 )
         finally:
             storage.close()
+        engines = engine_status(request.app.state.settings)
         return {
-            "status": case["status"],
-            "progress": progress,
+            "status": "failed" if interrupted else case["status"],
+            "progress": {"error": "ocr_interrupted"} if interrupted else progress,
+            "queue": queue,
             "reader": {
                 "engine": request.app.state.settings.ocr_engine,
-                "configured": request.app.state.settings.ocr_engine != "gemini"
-                or configured(request.app.state.settings),
+                "configured": available(engines),
+                "engines": engines,
+                "cloud_fallback": request.app.state.settings.ocr_engine == "multi_ocr"
+                and request.app.state.settings.enable_gcv,
             },
             "documents": documents,
             "analysis_available": False,
-            "comparison": compare_documents(documents, allow_automatic=True),
+            "comparison": compare_documents(
+                comparison_input(documents), allow_automatic=True, seven_fields=True
+            ),
         }
 
 
 class Review(BaseModel):
     text: str = Field(min_length=1, max_length=100000)
+
+
+class ClassificationReview(BaseModel):
+    document_type: DocumentType
+
+
+@router.post("/{case_id}/ocr/{document_id}/classification")
+def confirm_classification(
+    case_id: UUID, document_id: UUID, body: ClassificationReview, request: Request
+):
+    with connect(request) as connection:
+        case, user = owned_case(request, connection, case_id, lock=True)
+        if case["status"] != "needs_verification":
+            raise HTTPException(409, "OCR results are not ready")
+        row = connection.execute(
+            "UPDATE documents SET document_type=%s,type_confirmed=true WHERE id=%s "
+            "AND case_id=%s AND superseded_at IS NULL RETURNING id",
+            (body.document_type.value, document_id, case_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Document not found")
+        connection.execute(
+            "UPDATE document_ocr SET field_review=NULL,field_reviewed_at=NULL WHERE document_id=%s",
+            (document_id,),
+        )
+        connection.execute(
+            "INSERT INTO audit_logs(actor_id,action,target_id) VALUES "
+            "(%s,'document_type_confirmed',%s)",
+            (user["id"], document_id),
+        )
+    return {"saved": True}
 
 
 @router.post("/{case_id}/ocr/{document_id}/review")
@@ -290,14 +359,16 @@ class FieldReview(BaseModel):
 
 @router.post("/{case_id}/ocr/{document_id}/fields")
 def review_fields(case_id: UUID, document_id: UUID, body: FieldReview, request: Request):
-    if set(body.values) != set(LABELS) or any(len(v) > 500 for v in body.values.values()):
+    if set(body.values) not in (set(LABELS), set(FIELDS)) or any(
+        len(v) > 500 for v in body.values.values()
+    ):
         raise HTTPException(422, "Provide all supported fields, at most 500 characters each")
     with connect(request) as connection:
         case, user = owned_case(request, connection, case_id, lock=True)
         if case["status"] != "needs_verification":
             raise HTTPException(409, "OCR results are not ready")
         row = connection.execute(
-            "SELECT o.* FROM document_ocr o JOIN documents d "
+            "SELECT o.*,d.document_type,d.type_confirmed FROM document_ocr o JOIN documents d "
             "ON d.id=o.document_id WHERE d.id=%s AND d.case_id=%s "
             "AND d.superseded_at IS NULL",
             (document_id, case_id),
@@ -308,12 +379,22 @@ def review_fields(case_id: UUID, document_id: UUID, body: FieldReview, request: 
         try:
             aad = "ocr/" + str(document_id)
             original = json.loads(decrypt(bytes(row["result"]), storage.key, aad))
+            if row["type_confirmed"] and "classification" in original:
+                original["classification"]["needs_review"] = False
+                original["classification"]["confirmed_type"] = row["document_type"]
             text = (
                 decrypt(bytes(row["reviewed_text"]), storage.key, aad + "/review").decode()
                 if row["reviewed_text"]
                 else None
             )
-            current = suggest_fields(original["pages"], text)
+            current = extract_saved(
+                original,
+                row["document_type"],
+                text,
+                request.app.state.settings.ocr_confidence_threshold,
+            )
+            if set(body.values) != set(current["fields"]):
+                raise HTTPException(422, "Provide the fields for this extraction version")
             if (
                 current["version"] != body.source_version
                 or row["field_reviewed_at"] != body.previous_reviewed_at
