@@ -1,4 +1,4 @@
-"""Gemini document reading with an explicitly enabled local printed-text fallback."""
+"""Gemini-first extraction with an explicitly gated local Tesseract fallback."""
 
 import csv
 import io
@@ -38,22 +38,33 @@ def extract(
 ) -> dict:
     if not 1 <= page_count <= 10:
         raise ValueError("Invalid page count")
-    pages = []
     settings = Settings()
-    fallback_reason = None
     if settings.ocr_engine == "gemini":
-        from app.gemini_reader import ReaderError, read_document
+        from app.gemini_fields import run
+        from app.ocr_types import OCRError
 
-        if progress:
-            progress(1, "gemini")
         try:
-            return read_document(data, content_type, page_count, document_type, settings)
-        except ReaderError as error:
-            if not settings.tesseract_fallback or error.code == "gemini_not_configured":
+            return run(data, document_type, settings, progress)
+        except OCRError as error:
+            from app.tesseract_fallback import FALLBACK_ERRORS
+            from app.tesseract_fallback import run as fallback
+
+            if not settings.tesseract_fallback or error.code not in FALLBACK_ERRORS:
                 raise
-            fallback_reason = error.code
-    elif settings.ocr_engine != "tesseract":
-        raise ValueError("Unsupported OCR engine")
+            return fallback(data, document_type, settings, progress, reason=error.code)
+    if settings.ocr_engine != "multi_ocr":
+        from app.ocr_types import OCRError
+
+        raise OCRError("ocr_not_configured")
+    from app.multi_ocr import run
+
+    return run(data, document_type, settings, progress)
+
+
+def legacy_tesseract_extract(data, content_type, page_count, progress=None):
+    """Offline utility only; not an application extraction fallback."""
+    pages = []
+    fallback_reason = None
     with TemporaryDirectory(prefix="neerikkha-ocr-") as folder:
         directory = Path(folder)
         source = directory / "source"
