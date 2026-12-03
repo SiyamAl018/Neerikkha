@@ -13,7 +13,7 @@ import {
   ArrowRight,
   Info,
 } from 'lucide-react';
-import { OcrReview } from './OcrReview';
+import { OcrReview } from './MultiOcrReview';
 import { formatDigit } from './i18n';
 
 type Document = {
@@ -75,7 +75,9 @@ export function CaseDocuments({
   lang?: 'bn' | 'en';
 }) {
   const [state, setState] = useState<Readiness | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [operationBusy, setBusy] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const busy = operationBusy || batchBusy;
   const [error, setError] = useState('');
   const [dragActive, setDragActive] = useState<string | null>(null);
 
@@ -134,13 +136,16 @@ export function CaseDocuments({
       }
 
       if (!response.ok) {
+        const detail = await response.json().catch(() => ({}));
+        if (response.status === 429) throw new Error(t('দৈনিক সীমা পূর্ণ হয়েছে: সর্বোচ্চ ৩টি কেসে ৯টি নথি। বাংলাদেশ সময় রাত ১২টার পর আবার চেষ্টা করুন।', 'Daily limit reached: 9 documents across 3 cases. Try again after midnight Bangladesh time.'));
+        if (detail.detail === 'case_file_limit') throw new Error(t('একটি কেসে সর্বোচ্চ ৩০টি ফাইল যোগ করা যাবে।', 'A case can contain at most 30 files.'));
         throw new Error(
           response.status === 413
             ? t('ফাইলটি অনুমোদিত ১০ MB আকারের চেয়ে বড়।', 'File exceeds the allowed 10 MB limit.')
             : response.status === 422
             ? t(
-                'অনুমোদিত ফরম্যাট: PDF, JPG অথবা PNG। PDF সর্বোচ্চ ১০ পৃষ্ঠা এবং পাসওয়ার্ডমুক্ত হতে হবে।',
-                'Accepted formats: PDF, JPG, PNG (Max 10 pages for PDF, password-free).'
+                'বৈধ PDF, JPEG, PNG, TIFF, WEBP বা BMP দিন। সর্বোচ্চ ১০ পৃষ্ঠা/ফ্রেম, প্রতি পৃষ্ঠায় ২০ মেগাপিক্সেল; পাসওয়ার্ডমুক্ত হতে হবে।',
+                'Accepted: PDF, JPEG, PNG, TIFF, WEBP, BMP. At most 10 pages/frames, 20 MP/page; no passwords.'
               )
             : t('অনুরোধটি সম্পন্ন করা যায়নি। পুনরায় চেষ্টা করুন।', 'Operation failed. Please try again.')
         );
@@ -177,14 +182,26 @@ export function CaseDocuments({
           setState({ ...updated, status: (await started.json()).status });
         }
       }
+      return true;
     } catch (e) {
       setError(e instanceof Error ? e.message : t('সার্ভার সংযোগ ব্যর্থ হয়েছে।', 'Network connection failed.'));
+      return false;
     } finally {
       setBusy(false);
     }
   }
 
-  const uploadedCount = state?.documents.length ?? 0;
+  async function uploadFiles(kind: string, files: FileList | null) {
+    if (!files?.length || busy) return;
+    const selected = Array.from(files);
+    setBatchBusy(true);
+    try {
+      for (const file of selected) {
+        if (!await perform(`/documents/${kind}?append=true`, 'POST', file)) break;
+      }
+    } finally { setBatchBusy(false); }
+  }
+  const uploadedCount = new Set(state?.documents.map(d => d.document_type)).size;
   const isReady = state?.ready ?? false;
   const isConfirmed = state && state.status !== 'draft';
 
@@ -288,10 +305,7 @@ export function CaseDocuments({
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  const file = (new FormData(e.currentTarget).get('file') as File) || undefined;
-                  if (file instanceof File) {
-                    void perform(`/documents/${kind}`, 'POST', file).then(() => e.currentTarget.reset());
-                  }
+                    // File selection uploads the complete selection; Enter must not replace it.
                 }}
               >
                 <label
@@ -304,8 +318,7 @@ export function CaseDocuments({
                   onDrop={(e) => {
                     e.preventDefault();
                     setDragActive(null);
-                    const file = e.dataTransfer.files[0];
-                    if (file) void perform(`/documents/${kind}`, 'POST', file);
+                    void uploadFiles(kind, e.dataTransfer.files);
                   }}
                 >
                   <div className="dropzone-icon">
@@ -313,18 +326,18 @@ export function CaseDocuments({
                   </div>
                   <div className="dropzone-title">
                     {stored
-                      ? t('নথি প্রতিস্থাপন করতে ফাইল নির্বাচন করুন', 'Replace this document')
+                      ? t('আরও ফাইল যোগ করুন', 'Add more files')
                       : t('ফাইল ড্রপ করুন অথবা ব্রাউজ করুন', 'Drop file here or click to browse')}
                   </div>
-                  <div className="dropzone-subtitle">PDF, JPG, PNG (Max 10 MB, ≤ 10 pages)</div>
+                  <div className="dropzone-subtitle">PDF, JPEG, PNG, TIFF, WEBP, BMP (10 MB / 10 pages)</div>
                   <input
                     type="file"
                     name="file"
-                    accept=".pdf,.jpg,.jpeg,.png"
+                    multiple
+                    accept=".pdf,.jpg,.jpeg,.png,.tif,.tiff,.webp,.bmp"
                     disabled={busy || !state}
                     onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (file) void perform(`/documents/${kind}`, 'POST', file);
+                      void uploadFiles(kind, e.target.files);
                     }}
                   />
                 </label>
@@ -344,6 +357,12 @@ export function CaseDocuments({
                   </button>
                 </div>
               )}
+              {state?.documents.filter(d => d.document_type === kind).map((d, i) => <p key={d.id}>
+                <button type="button" className="btn btn-secondary btn-sm" disabled={busy}
+                  onClick={() => void perform(`/documents/${d.id}/download`, 'GET')}>
+                  {t('ফাইল', 'File')} {i + 1} · {d.page_count} {t('পৃষ্ঠা', 'pages')} ↓
+                </button>
+              </p>)}
 
               {hasLowRes && (
                 <div
