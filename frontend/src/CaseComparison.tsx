@@ -15,6 +15,13 @@ import {
 import { i18n, formatDigit } from './i18n';
 
 export type Comparison = {
+  rag_handoff?: {
+    required: boolean;
+    summary_bn?: string;
+    summary_en?: string;
+    fingerprint?: string;
+    payload?: Record<string, unknown>;
+  };
   reviewed_count: number;
   preliminary?: boolean;
   rows: {
@@ -78,12 +85,12 @@ export function CaseComparison({
             >
               <Scale size={14} />
               {data.preliminary
-                ? t('প্রাথমিক তুলনামূলক ম্যাট্রিক্স (AI প্রিভিউ)', 'PRELIMINARY TITLE CONCORDANCE MATRIX')
-                : t('যাচাইকৃত স্বত্ব সমতা ম্যাট্রিক্স (VERIFIED)', 'VERIFIED TITLE DUE DILIGENCE MATRIX')}
+                ? t('প্রাথমিক তথ্য তুলনা', 'Preliminary comparison')
+                : t('সংরক্ষিত তথ্যের তুলনা', 'Reviewed comparison')}
             </div>
 
             <h3 style={{ fontSize: 22, fontWeight: 800, color: 'var(--neutral-950)' }}>
-              {t('তিন দপ্তরের তথ্যের পারস্পরিক সামঞ্জস্য ও সমতা বিশ্লেষণ', 'Tri-Office Reconciliation & Title Concordance')}
+              {t('দলিল, খতিয়ান ও নামজারির তথ্য তুলনা', 'Compare deed, khatian and mutation')}
             </h3>
 
             <p style={{ fontSize: 13, color: 'var(--neutral-600)', marginTop: 4, maxWidth: 720 }}>
@@ -93,8 +100,8 @@ export function CaseComparison({
                     'Comparing deed conveyance, revenue mutation, and survey RoR Khatian to highlight discrepancies.'
                   )
                 : t(
-                    'আপনার সংরক্ষিত সংশোধনের ভিত্তিতে প্রস্তুতকৃত চূড়ান্ত সমতা ম্যাট্রিক্স।',
-                    'Concordance calculated from your verified and reviewed ground-truth values.'
+                    'আপনার সংরক্ষিত সংশোধনের ভিত্তিতে তথ্য তুলনা করা হয়েছে। মিল পাওয়া মালিকানার প্রমাণ নয়।',
+                    'Comparison uses your saved corrections. Matching values do not establish ownership.'
                   )}
             </p>
           </div>
@@ -294,6 +301,18 @@ export function CaseComparison({
           </tbody>
         </table>
       </div>
+
+      {data.rag_handoff?.required && <section aria-label={t('অমিলের সারসংক্ষেপ', 'Mismatch summary')} style={{ padding: '24px 28px', borderTop: '1px solid var(--neutral-200)' }}>
+        <h3>{t('অমিলের সারসংক্ষেপ', 'Mismatch summary')}</h3>
+        <p style={{ whiteSpace: 'pre-wrap', lineHeight: 1.8 }}>{lang === 'bn' ? data.rag_handoff.summary_bn : data.rag_handoff.summary_en}</p>
+        <p>{t('আইনি তথ্য অনুসন্ধানের জন্য সারাংশ প্রস্তুত। RAG সেবা এখনো যুক্ত হয়নি; কোনো তথ্য পাঠানো হয়নি বা আইনি সমাধান তৈরি হয়নি।', 'The summary is ready for legal-source retrieval. RAG is not connected yet; nothing has been sent and no legal solution has been generated.')}</p>
+        <button type="button" className="btn btn-secondary" onClick={() => {
+          const blob = new Blob([JSON.stringify(data.rag_handoff?.payload, null, 2)], { type: 'application/json' });
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement('a'); link.href = url; link.download = 'legal-rag-summary.json'; link.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }}>{t('RAG-এর জন্য সারাংশ ডাউনলোড', 'Download RAG summary')}</button>
+      </section>}
 
       {/* Explanatory Legal Footnote */}
       <div

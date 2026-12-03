@@ -169,14 +169,20 @@ def logout(request: Request):
 
 @router.post("/cases", status_code=201)
 def create_case(body: NewCase, request: Request):
+    from uuid import uuid4
+
+    from app.daily_limits import consume
+
     with connect(request) as connection:
         user = identity(request, connection)
         if user["role"] not in ("buyer", "professional"):
             raise HTTPException(403, "Not permitted")
+        case_id = uuid4()
+        consume(connection, user["id"], case_id, "case")
         return connection.execute(
-            "INSERT INTO cases(owner_id,reference,mouza,survey_type) VALUES (%s,%s,%s,%s) "
+            "INSERT INTO cases(id,owner_id,reference,mouza,survey_type) VALUES (%s,%s,%s,%s,%s) "
             "RETURNING id,reference,mouza,survey_type,status",
-            (user["id"], body.reference, body.mouza, body.survey_type),
+            (case_id, user["id"], body.reference, body.mouza, body.survey_type),
         ).fetchone()
 
 
