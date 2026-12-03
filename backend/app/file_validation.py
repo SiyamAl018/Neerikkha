@@ -6,7 +6,11 @@ from PIL import Image, UnidentifiedImageError
 from pypdf import PdfReader
 
 MAX_BYTES = 10 * 1024 * 1024
-MAX_PIXELS = 30_000_000
+MAX_PIXELS = 20_000_000
+IMAGE_MIMES = {
+    "PNG": "image/png", "JPEG": "image/jpeg", "TIFF": "image/tiff",
+    "WEBP": "image/webp", "BMP": "image/bmp",
+}
 
 
 @dataclass
@@ -47,18 +51,25 @@ def validate_file(data: bytes) -> ValidatedFile:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(io.BytesIO(data)) as image:
-                if image.format not in ("PNG", "JPEG"):
+                if image.format not in IMAGE_MIMES:
                     raise InvalidFile("invalid_file")
                 if image.width * image.height > MAX_PIXELS:
                     raise InvalidFile("image_dimensions")
-                if getattr(image, "n_frames", 1) != 1:
+                count = getattr(image, "n_frames", 1)
+                if not 1 <= count <= 10:
+                    raise InvalidFile("page_limit")
+                if count != 1 and image.format != "TIFF":
                     raise InvalidFile("invalid_file")
-                mime = "image/png" if image.format == "PNG" else "image/jpeg"
+                mime = IMAGE_MIMES[image.format]
                 low_resolution = min(image.size) < 1000
-                image.verify()
+                for frame in range(count):
+                    image.seek(frame)
+                    if image.width * image.height > MAX_PIXELS:
+                        raise InvalidFile("image_dimensions")
+                    image.load()
             with Image.open(io.BytesIO(data)) as image:
                 image.load()
-            return ValidatedFile(mime, 1, ["low_resolution"] if low_resolution else [])
+            return ValidatedFile(mime, count, ["low_resolution"] if low_resolution else [])
     except InvalidFile:
         raise
     except (

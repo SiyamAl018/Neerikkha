@@ -5,6 +5,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from starlette.concurrency import run_in_threadpool
 
 from app.accounts import connect, identity
+from app.daily_limits import consume
 from app.documents import DocumentType, document_readiness
 from app.file_validation import MAX_BYTES, InvalidFile, validate_file
 from app.storage import DocumentStorage
@@ -53,7 +54,7 @@ def authorize_upload(request, case_id):
         owned_case(request, connection, case_id)
 
 
-def save_document(request, case_id, kind, data):
+def save_document(request, case_id, kind, data, append=False):
     from psycopg.types.json import Jsonb
 
     try:
@@ -68,13 +69,21 @@ def save_document(request, case_id, kind, data):
             case, user = owned_case(request, connection, case_id, lock=True)
             if case["status"] not in ("draft", "documents_ready", "needs_verification", "failed"):
                 raise HTTPException(409, "Case is being processed")
+            consume(connection, user["id"], case_id, "document")
             storage.put(object_key, data)
             uploaded = True
-            connection.execute(
-                "UPDATE documents SET superseded_at=now() WHERE case_id=%s "
-                "AND document_type=%s AND superseded_at IS NULL",
-                (case_id, kind.value),
-            )
+            count = connection.execute(
+                "SELECT count(*) AS n FROM documents WHERE case_id=%s AND superseded_at IS NULL",
+                (case_id,),
+            ).fetchone()["n"]
+            if append and count >= 30:
+                raise HTTPException(422, "case_file_limit")
+            if not append:
+                connection.execute(
+                    "UPDATE documents SET superseded_at=now() WHERE case_id=%s "
+                    "AND document_type=%s AND superseded_at IS NULL",
+                    (case_id, kind.value),
+                )
             connection.execute(
                 "INSERT INTO documents(case_id,document_type,object_key,sha256,byte_size,"
                 "verified_content,content_type,page_count,warnings,encryption_key_id) "
@@ -115,7 +124,7 @@ def save_document(request, case_id, kind, data):
 
 
 @router.post("/{case_id}/documents/{kind}", status_code=201)
-async def upload(case_id: UUID, kind: DocumentType, request: Request):
+async def upload(case_id: UUID, kind: DocumentType, request: Request, append: bool = False):
     # Raw binary body: authenticate before buffering; never trust filename or Content-Type.
     await run_in_threadpool(authorize_upload, request, case_id)
     data = bytearray()
@@ -123,7 +132,7 @@ async def upload(case_id: UUID, kind: DocumentType, request: Request):
         if len(data) + len(chunk) > MAX_BYTES:
             raise HTTPException(413, "file_size")
         data.extend(chunk)
-    return await run_in_threadpool(save_document, request, case_id, kind, bytes(data))
+    return await run_in_threadpool(save_document, request, case_id, kind, bytes(data), append)
 
 
 @router.post("/{case_id}/confirm-documents")
@@ -165,9 +174,14 @@ def download(case_id: UUID, document_id: UUID, request: Request):
             "VALUES (%s,'document_downloaded',%s)",
             (user["id"], document_id),
         )
-    extension = {"application/pdf": "pdf", "image/png": "png", "image/jpeg": "jpg"}[
-        document["content_type"]
-    ]
+    extension = {
+        "application/pdf": "pdf",
+        "image/png": "png",
+        "image/jpeg": "jpg",
+        "image/tiff": "tiff",
+        "image/webp": "webp",
+        "image/bmp": "bmp",
+    }[document["content_type"]]
     return Response(
         data,
         media_type=document["content_type"],
@@ -179,6 +193,30 @@ def download(case_id: UUID, document_id: UUID, request: Request):
             "X-Content-Type-Options": "nosniff",
         },
     )
+
+
+@router.get("/{case_id}/documents/{document_id}/pages/{page}")
+def page_preview(
+    case_id: UUID, document_id: UUID, page: int, request: Request, processed: bool = False
+):
+    from app.page_images import pages_from_bytes, png_bytes
+
+    with connect(request) as connection:
+        owned_case(request, connection, case_id)
+        row = connection.execute(
+            "SELECT object_key,page_count FROM documents WHERE id=%s AND case_id=%s "
+            "AND superseded_at IS NULL",
+            (document_id, case_id),
+        ).fetchone()
+        if not row or not 1 <= page <= row["page_count"]:
+            raise HTTPException(404, "Page not found")
+        storage = DocumentStorage(request.app.state.settings)
+        try:
+            image = next(pages_from_bytes(storage.get(row["object_key"]), only_page=page))
+            data = png_bytes(image.image if processed else image.original)
+        finally:
+            storage.close()
+    return Response(data, media_type="image/png", headers={"Cache-Control": "no-store"})
 
 
 @router.delete("/{case_id}", status_code=204)
