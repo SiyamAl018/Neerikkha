@@ -6,6 +6,7 @@ from collections import Counter
 from decimal import Decimal
 
 from app.field_extraction import LABELS, field_identity
+from app.mismatch_summary import build_handoff
 
 KINDS = ("deed", "mutation", "khatian")
 KIND_LABELS = {"deed": "দলিল", "mutation": "নামজারি", "khatian": "খতিয়ান"}
@@ -51,9 +52,7 @@ def unit_key(unit: str) -> str:
 def plot_members(value: str) -> set[str]:
     """Split a dag entry into its parts without changing digits or leading zeroes."""
     text = field_identity("plot_number", value)
-    members = {
-        token.strip(TRIM) for token in SEPARATORS.split(text) if token.strip(TRIM)
-    }
+    members = {token.strip(TRIM) for token in SEPARATORS.split(text) if token.strip(TRIM)}
     return {member for member in members if member not in PLOT_CONJUNCTIONS}
 
 
@@ -71,7 +70,7 @@ def _stated(raw: dict) -> str:
 
 
 def _kinds(values: list[str], locative: bool = False) -> str:
-    names = (KIND_LOCATIVE if locative else KIND_LABELS)
+    names = KIND_LOCATIVE if locative else KIND_LABELS
     return ", ".join(names[kind] for kind in values)
 
 
@@ -111,7 +110,26 @@ def _summary(rows: list[dict]) -> dict:
     }
 
 
-def compare_documents(documents: list[dict], allow_automatic: bool = False) -> dict:
+def compare_documents(
+    documents: list[dict], allow_automatic: bool = False, *, seven_fields=False
+) -> dict:
+    seven_fields = seven_fields or any(
+        d.get("comparison_schema") == "land-seven-v1" for d in documents
+    )
+    public_keys = {"plot_number": "dag_number", "area": "land_area"} if seven_fields else {}
+    keys = (
+        (
+            "owner_name",
+            "father_or_husband_name",
+            "mouza",
+            "jl_number",
+            "plot_number",
+            "area",
+            "land_type",
+        )
+        if seven_fields
+        else LABELS
+    )
     by_kind = {d["document_type"]: d for d in documents}
     valid = {
         kind: bool(by_kind.get(kind, {}).get("field_review"))
@@ -157,25 +175,21 @@ def compare_documents(documents: list[dict], allow_automatic: bool = False) -> d
     if missing_context:
         blocked = "context_required"
         labels = ", ".join(CONTEXT_LABELS[key] for key in missing_context)
-        blocked_note = (
-            f"তুলনার ভিত্তি অসম্পূর্ণ: {labels} পাওয়া যায়নি; "
-            "তাই দাগ ও পরিমাণ তুলনা করা হয়নি।"
-        )
+        blocked_note = f"তুলনার ভিত্তি অসম্পূর্ণ: {labels} পাওয়া যায়নি; তাই দাগ ও পরিমাণ তুলনা করা হয়নি।"
     elif not survey_known:
         blocked = "unsupported_survey"
         blocked_note = "জরিপের ধরন (CS/SA/RS/BS) শনাক্ত করা যায়নি; দাগ ও পরিমাণ তুলনা করা হয়নি।"
     elif differing_context:
         blocked = "context_differs"
         blocked_note = (
-            f"নথিভেদে {', '.join(differing_context)} আলাদা; একই জমি ধরে নিয়ে "
-            "দাগ বা পরিমাণ তুলনা করা হয়নি।"
+            f"নথিভেদে {', '.join(differing_context)} আলাদা; একই জমি ধরে নিয়ে দাগ বা পরিমাণ তুলনা করা হয়নি।"
         )
     else:
         blocked = None
         blocked_note = ""
 
     rows = []
-    for key in LABELS:
+    for key in keys:
         raw, normalized = identity(key)
         present = {kind: bool(value) for kind, value in normalized.items()}
         compared = [kind for kind in KINDS if present[kind]]
@@ -190,7 +204,7 @@ def compare_documents(documents: list[dict], allow_automatic: bool = False) -> d
         elif missing_in:
             status = "incomplete"
             note = f"{_kinds(missing_in, locative=True)} এই তথ্য নেই; অন্য নথিতে আছে — তুলনা অসম্পূর্ণ।"
-        elif key in REFERENCE_FIELDS:
+        elif key in REFERENCE_FIELDS and not (seven_fields and key == "owner_name"):
             status = "reference_only"
             note = (
                 "নাম নথি ও ভূমিকা অনুযায়ী ভিন্ন হতে পারে; সমতা যাচাই করা হয় না।"
@@ -208,7 +222,9 @@ def compare_documents(documents: list[dict], allow_automatic: bool = False) -> d
                     context_check[field] = (
                         "match" if len(set(context[field].values())) == 1 else "different"
                     )
-            if blocked:
+            # Seven-field UI compares the written values independently. Context
+            # remains metadata, not a prerequisite for reporting value equality.
+            if blocked and not seven_fields:
                 status = blocked
                 note = blocked_note
             elif key == "plot_number":
@@ -216,7 +232,7 @@ def compare_documents(documents: list[dict], allow_automatic: bool = False) -> d
                 union = set().union(*members.values())
                 if all(member_set == union for member_set in members.values()):
                     status = "match"
-                    note = "তিনটি নথিতেই একই দাগ নম্বর।"
+                    note = "তিনটি নথিতেই মান এক।" if seven_fields else "তিনটি নথিতেই একই দাগ নম্বর।"
                 elif set.intersection(*members.values()):
                     status = "partial_match"
                     note = (
@@ -243,7 +259,11 @@ def compare_documents(documents: list[dict], allow_automatic: bool = False) -> d
                     note = f"একক ভিন্ন ({_stated(raw)}); রূপান্তর না করে তুলনা বন্ধ রাখা হয়েছে।"
                 elif len({amount for amount, _ in parsed.values()}) == 1:
                     status = "match"
-                    note = "তিনটি নথিতেই একই পরিমাণ ও একই একক।"
+                    note = (
+                        "তিনটি নথিতেই মান এক।"
+                        if seven_fields
+                        else "তিনটি নথিতেই একই পরিমাণ ও একই একক।"
+                    )
                 else:
                     status = "different"
                     note = f"পরিমাণ এক নয়: {_stated(raw)}। মূল নথি দেখে যাচাই করুন।"
@@ -260,7 +280,7 @@ def compare_documents(documents: list[dict], allow_automatic: bool = False) -> d
                 note = f"মান এক নয়: {_stated(raw)}। মূল নথি দেখে যাচাই করুন।"
         rows.append(
             {
-                "field": key,
+                "field": public_keys.get(key, key),
                 "values": raw,
                 "status": status,
                 "note": note,
@@ -271,13 +291,13 @@ def compare_documents(documents: list[dict], allow_automatic: bool = False) -> d
             }
         )
     summary = _summary(rows)
-    return {
+    result = {
         "reviewed_count": reviewed,
         "preliminary": allow_automatic and reviewed != 3,
         "required_count": 3,
         "rows": rows,
         "summary": summary,
-        "rule_version": "reviewed-comparison-v2",
+        "rule_version": "land-seven-comparison-v1" if seven_fields else "reviewed-comparison-v2",
         "risk_assessment_available": False,
         "documents": [
             {
@@ -289,3 +309,5 @@ def compare_documents(documents: list[dict], allow_automatic: bool = False) -> d
             for kind in KINDS
         ],
     }
+    result["rag_handoff"] = build_handoff(rows, result["preliminary"], result["documents"])
+    return result
