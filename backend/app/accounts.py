@@ -10,6 +10,8 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 from pydantic_core import PydanticCustomError
 
+from app import supabase_users
+
 router = APIRouter(prefix="/api/v1")
 
 
@@ -115,13 +117,22 @@ def register(body: Registration, request: Request):
     throttle(request)
     try:
         with connect(request) as connection:
-            return connection.execute(
+            user = connection.execute(
                 "INSERT INTO users(email,display_name,password_hash,role) "
-                "VALUES (%s,%s,%s,'buyer') RETURNING id,email,display_name,role",
+                "VALUES (%s,%s,%s,'buyer') RETURNING id,email,display_name,role,active,created_at",
                 (body.email.lower(), body.display_name, password_hash(body.password)),
             ).fetchone()
     except UniqueViolation:
         raise HTTPException(409, "Registration unavailable") from None
+    settings = request.app.state.settings
+    supabase_users.sync_user(user, settings, cases_count=0)
+    supabase_users.log_activity(str(user["id"]), "register", settings, email=user["email"])
+    return {
+        "id": user["id"],
+        "email": user["email"],
+        "display_name": user["display_name"],
+        "role": user["role"],
+    }
 
 
 @router.post("/auth/login")
@@ -147,7 +158,19 @@ def login(body: Credentials, request: Request):
         connection.execute(
             "INSERT INTO audit_logs(actor_id,action) VALUES (%s,'login')", (user["id"],)
         )
-        return {"access_token": token, "token_type": "bearer", "expires_in": 1800}
+        case_row = connection.execute(
+            "SELECT count(*) AS total FROM cases WHERE owner_id=%s AND deleted_at IS NULL",
+            (user["id"],),
+        ).fetchone()
+    settings = request.app.state.settings
+    supabase_users.sync_user(
+        user,
+        settings,
+        last_login=True,
+        cases_count=case_row["total"] if case_row else 0,
+    )
+    supabase_users.log_activity(str(user["id"]), "login", settings, email=user["email"])
+    return {"access_token": token, "token_type": "bearer", "expires_in": 1800}
 
 
 @router.get("/auth/me")
@@ -155,6 +178,14 @@ def me(request: Request):
     with connect(request) as connection:
         user = identity(request, connection)
         user.pop("session_id")
+        details = connection.execute(
+            "SELECT created_at, (SELECT count(*) FROM cases c WHERE c.owner_id=u.id "
+            "AND c.deleted_at IS NULL) AS cases_count FROM users u WHERE u.id=%s",
+            (user["id"],),
+        ).fetchone()
+        if details:
+            user["created_at"] = details["created_at"]
+            user["cases_count"] = details["cases_count"]
         return user
 
 
@@ -165,6 +196,53 @@ def logout(request: Request):
         connection.execute(
             "UPDATE auth_sessions SET revoked_at=now() WHERE id=%s", (user["session_id"],)
         )
+    supabase_users.log_activity(
+        str(user["id"]), "logout", request.app.state.settings, email=user["email"]
+    )
+
+
+@router.get("/users")
+def list_tracked_users(request: Request):
+    with connect(request) as connection:
+        identity(request, connection)
+        remote = supabase_users.list_users(request.app.state.settings)
+        if remote is not None:
+            return {"source": "supabase", "users": remote}
+        rows = connection.execute(
+            "SELECT u.id, u.email, u.display_name, u.role, u.active, u.created_at, "
+            "(SELECT count(*) FROM cases c WHERE c.owner_id=u.id AND c.deleted_at IS NULL) "
+            "AS cases_count, "
+            "(SELECT max(a.created_at) FROM audit_logs a "
+            "WHERE a.actor_id=u.id AND a.action='login') AS last_login_at "
+            "FROM users u ORDER BY u.created_at DESC LIMIT 100"
+        ).fetchall()
+        return {"source": "local", "users": rows}
+
+
+@router.get("/users/{user_id}")
+def tracked_user_details(user_id: UUID, request: Request):
+    with connect(request) as connection:
+        identity(request, connection)
+        remote = supabase_users.get_user_details(str(user_id), request.app.state.settings)
+        if remote is not None:
+            return remote
+        user = connection.execute(
+            "SELECT u.id, u.email, u.display_name, u.role, u.active, u.created_at, "
+            "(SELECT count(*) FROM cases c WHERE c.owner_id=u.id AND c.deleted_at IS NULL) "
+            "AS cases_count, "
+            "(SELECT max(a.created_at) FROM audit_logs a "
+            "WHERE a.actor_id=u.id AND a.action='login') AS last_login_at "
+            "FROM users u WHERE u.id=%s",
+            (user_id,),
+        ).fetchone()
+        if not user:
+            raise HTTPException(404, "User not found")
+        activity = connection.execute(
+            "SELECT id, action, target_id, created_at FROM audit_logs "
+            "WHERE actor_id=%s ORDER BY created_at DESC LIMIT 25",
+            (user_id,),
+        ).fetchall()
+        return {"source": "local", "user": user, "activity": activity}
 
 
 @router.post("/cases", status_code=201)
@@ -179,11 +257,30 @@ def create_case(body: NewCase, request: Request):
             raise HTTPException(403, "Not permitted")
         case_id = uuid4()
         consume(connection, user["id"], case_id, "case")
-        return connection.execute(
+        case = connection.execute(
             "INSERT INTO cases(id,owner_id,reference,mouza,survey_type) VALUES (%s,%s,%s,%s,%s) "
             "RETURNING id,reference,mouza,survey_type,status",
             (case_id, user["id"], body.reference, body.mouza, body.survey_type),
         ).fetchone()
+        case_row = connection.execute(
+            "SELECT count(*) AS total FROM cases WHERE owner_id=%s AND deleted_at IS NULL",
+            (user["id"],),
+        ).fetchone()
+    settings = request.app.state.settings
+    supabase_users.sync_user(
+        user,
+        settings,
+        cases_count=case_row["total"] if case_row else None,
+    )
+    supabase_users.log_activity(
+        str(user["id"]),
+        "case_created",
+        settings,
+        email=user["email"],
+        target_id=str(case_id),
+        metadata={"reference": body.reference, "mouza": body.mouza},
+    )
+    return case
 
 
 @router.get("/cases/{case_id}")
