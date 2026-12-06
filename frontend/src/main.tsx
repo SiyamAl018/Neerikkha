@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { AuthForm } from './AuthForm';
 import { CaseDocuments } from './CaseDocuments';
+import { AskPage, DeedPage } from './Rag';
 import './workspace.css';
 
 type Case = { id: string; reference: string; status: string };
@@ -10,6 +11,7 @@ function App() {
   const [token, setToken] = useState(''); const [busy, setBusy] = useState(false);
   const [error, setError] = useState(''); const [cases, setCases] = useState<Case[]>([]);
   const [selected, setSelected] = useState(''); const [revision, setRevision] = useState(0);
+  const [page, setPage] = useState<'cases' | 'ask' | 'deed'>('cases');
   const expired = useCallback(() => { setToken(''); setSelected(''); setCases([]); }, []);
   const t = (bn: string, en: string) => lang === 'bn' ? bn : en;
   async function deleteSelectedCase() {
@@ -61,14 +63,21 @@ function App() {
     </div></header>
     {error && <p className="banner-notice danger" role="alert">{error}</p>}
     {!token ? <AuthForm busy={busy} onSubmit={authenticate} lang={lang} /> : <>
+      <nav className="rag-nav" aria-label={t('প্রধান মেনু', 'Main navigation')}>
+        {(['cases', 'ask', 'deed'] as const).map(item => <button type="button" key={item} className={`btn ${page === item ? 'btn-primary' : 'btn-secondary'}`} aria-current={page === item ? 'page' : undefined} onClick={() => setPage(item)}>
+          {item === 'cases' ? t('আমার কেস', 'My cases') : item === 'ask' ? t('জিজ্ঞাসা', 'Ask') : t('দলিল পড়ুন', 'Read a deed')}
+        </button>)}
+      </nav>
+      {page === 'ask' && <AskPage key={token} token={token} onExpired={expired} lang={lang} />}
+      {page === 'deed' && <DeedPage key={token} token={token} onExpired={expired} lang={lang} />}
+      {page === 'cases' && <>
       <section className="workspace-card"><h2>{t('নতুন কেস', 'New case')}</h2>
-        <p>{t('দৈনিক সীমা: ৩টি কেসে সর্বোচ্চ ৯টি নথি। বাংলাদেশ সময় রাত ১২টায় সীমা পুনরায় শুরু হয়।', 'Daily allowance: up to 9 documents across 3 cases. Resets at midnight Bangladesh time.')}</p>
         <form className="case-create-form" onSubmit={async e => {
           e.preventDefault(); const form = e.currentTarget; setBusy(true); setError('');
           try {
             const r = await fetch('/api/v1/cases', { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(Object.fromEntries(new FormData(form))) });
             if (r.status === 401) { expired(); return; }
-            if (r.status === 429) throw Error(t('আজকের ৩টি কেসের সীমা পূর্ণ হয়েছে। বাংলাদেশ সময় রাত ১২টার পর আবার চেষ্টা করুন।', 'Daily limit of 3 cases reached. Try again after midnight Bangladesh time.'));
+            if (r.status === 429) throw Error('Limit Ended');
             if (!r.ok) throw Error(t('কেস তৈরি হয়নি।', 'Could not create case.'));
             setSelected((await r.json()).id); setRevision(v => v + 1); form.reset();
           } catch (e) { setError(e instanceof Error ? e.message : 'Request failed'); } finally { setBusy(false); }
@@ -79,9 +88,17 @@ function App() {
           <button className="btn btn-primary" disabled={busy}>{t('তৈরি করুন', 'Create')}</button>
         </form>
       </section>
-      <label>{t('কেস খুলুন', 'Open case')} <select value={selected} onChange={e => setSelected(e.target.value)}><option value="">—</option>{cases.map(c => <option key={c.id} value={c.id}>{c.reference}</option>)}</select></label>
-      {selected && <button type="button" className="btn btn-secondary" style={{ marginLeft: 12, color: '#a12626' }} disabled={busy} onClick={() => void deleteSelectedCase()}>{t('কেস মুছে ফেলুন', 'Delete case')}</button>}
+      <div className="case-picker-bar">
+        <div className="case-picker"><label htmlFor="case-picker">{t('কেস খুলুন', 'Open case')}</label>
+          <select id="case-picker" value={selected} onChange={e => setSelected(e.target.value)}>
+            <option value="">{cases.length ? t('একটি কেস বেছে নিন', 'Select a case') : t('এখনও কোনো কেস নেই', 'No cases yet')}</option>
+            {cases.map(c => <option key={c.id} value={c.id}>{c.reference}</option>)}
+          </select>
+        </div>
+        {selected && <button type="button" className="btn btn-secondary case-delete" disabled={busy} onClick={() => void deleteSelectedCase()}>{t('কেস মুছে ফেলুন', 'Delete case')}</button>}
+      </div>
       {selected && <CaseDocuments key={selected} caseId={selected} token={token} onExpired={expired} lang={lang} />}
+      </>}
     </>}
   </main>;
 }
