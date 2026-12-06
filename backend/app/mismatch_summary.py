@@ -52,7 +52,9 @@ def build_handoff(rows, preliminary, documents):
     if not issues:
         return {"required": False, "status": "not_needed", "issues": [], "data_gaps": gaps}
     review_bn = (
-        "স্বয়ংক্রিয় পাঠভিত্তিক প্রাথমিক সারাংশ।" if preliminary else "সংরক্ষিত যাচাইকৃত মানের ভিত্তিতে সারাংশ।"
+        "স্বয়ংক্রিয় পাঠভিত্তিক প্রাথমিক সারাংশ।"
+        if preliminary
+        else "সংরক্ষিত যাচাইকৃত মানের ভিত্তিতে সারাংশ।"
     )
     review_en = (
         "Preliminary summary from extracted values."
