@@ -2,6 +2,9 @@
 
 from fastapi import HTTPException
 
+DAILY_CASE_LIMIT = 3
+DAILY_DOCUMENT_LIMIT = 9
+
 
 def consume(connection, user_id, case_id, kind):
     # Same lock across all case creation/uploads for this account, across workers.
@@ -16,9 +19,9 @@ def consume(connection, user_id, case_id, kind):
         "FROM daily_usage_events WHERE user_id=%s AND usage_day=%s",
         (case_id, user_id, day),
     ).fetchone()
-    if not usage["known_case"] and usage["cases"] >= 3:
+    if not usage["known_case"] and usage["cases"] >= DAILY_CASE_LIMIT:
         raise HTTPException(429, "daily_case_limit")
-    if kind == "document" and usage["documents"] >= 9:
+    if kind == "document" and usage["documents"] >= DAILY_DOCUMENT_LIMIT:
         raise HTTPException(429, "daily_document_limit")
     connection.execute(
         "INSERT INTO daily_usage_events(user_id,usage_day,case_id,kind) VALUES (%s,%s,%s,%s)",
